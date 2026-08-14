@@ -1,0 +1,48 @@
+'use strict';
+// 验证 FASHN 模型：CPU 推理 + 输出维度 + 分割结果
+const path = require('path');
+const { Detector } = require('../src/inference/detectors');
+const { streamFrames, probeVideo } = require('../src/pipeline/ffmpeg');
+
+async function main() {
+  const root = path.join(__dirname, '..');
+  const input = path.join(root, '测试视频.mp4');
+  const logger = (m) => console.log(m);
+
+  const detector = new Detector({
+    modelPath: path.join(root, 'model', 'fashn_human_parser.onnx'),
+    modelType: 'fashn',
+    inputWidth: 384,
+    inputHeight: 576,
+    scoreThreshold: 0.2,
+    nmsScoreThreshold: 0.25,
+    nmsIoUThreshold: 0.45,
+    preferredProviders: ['dml'], // 应触发 DML 运行失败 → 回退 CPU
+    dimensionOverrides: { batch_size: 1, num_channels: 3, height: 576, width: 384 },
+  }, logger);
+  await detector.init();
+
+  const { width, height } = await probeVideo(input, { ffmpegPath: path.join(root, 'ffmpeg.exe'), ffprobePath: path.join(root, 'ffprobe.exe'), logger });
+  const frames = streamFrames(input, path.join(root, 'ffmpeg.exe'), { width, height });
+  const first = (await frames.next()).value;
+  console.log('frame:', first.width, 'x', first.height);
+
+  const t0 = Date.now();
+  const dets = await detector.detect({ buffer: first.buffer, width: first.width, height: first.height });
+  console.log('FASHN detections:', dets.length, 'in', Date.now() - t0, 'ms');
+  for (const d of dets.slice(0, 6)) {
+    console.log(`  ${d.className} score=${d.score.toFixed(3)} box=${JSON.stringify(d.box)} maskLen=${d.mask ? d.mask.length : 0}`);
+  }
+  if (dets.length > 0) {
+    const m = dets[0].mask;
+    let nonZero = 0;
+    for (let i = 0; i < m.length; i++) if (m[i] !== 0) nonZero++;
+    console.log('mask nonZero pixels:', nonZero, '/', m.length);
+  }
+  detector.release();
+  // 关闭残留 ffmpeg（测试用）
+  await frames.return && null;
+  process.exit(0);
+}
+
+main().catch((e) => { console.error('FAILED:', e); process.exit(1); });

@@ -1,0 +1,28 @@
+# 依赖
+node_modules/
+
+# 构建产物
+dist/
+release/
+out/
+
+# 二进制工具与模型（体积大，不入库）
+ffmpeg.exe
+ffprobe.exe
+model/*.onnx
+
+# 视频文件
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.flv
+*.wmv
+
+# 日志
+logs/
+*.log
+
+# 系统文件
+Thumbs.db
+.DS_Store

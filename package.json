@@ -1,0 +1,66 @@
+{
+  "name": "safe-vision",
+  "version": "1.0.0",
+  "description": "本地视频敏感内容检测与遮挡处理桌面应用",
+  "main": "main.js",
+  "author": "safe-vision",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "smoke": "electron . --smoke-test",
+    "pack": "electron-builder --dir",
+    "dist": "electron-builder --win"
+  },
+  "build": {
+    "appId": "com.safevision.app",
+    "productName": "Safe Vision",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "renderer/**",
+      "src/**",
+      "assets/icon.*",
+      "assets/icons/**",
+      "node_modules/**",
+      "ffmpeg.exe",
+      "ffprobe.exe",
+      "model/**"
+    ],
+    "asarUnpack": [
+      "assets/**",
+      "ffmpeg.exe",
+      "ffprobe.exe",
+      "model/**"
+    ],
+    "npmRebuild": false,
+    "win": {
+      "icon": "assets/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Safe Vision",
+      "artifactName": "SafeVision-${version}-Setup.${ext}"
+    }
+  },
+  "dependencies": {
+    "onnxruntime-node": "^1.27.0"
+  },
+  "devDependencies": {
+    "electron": "^43.4.0",
+    "electron-builder": "^26.15.3"
+  }
+}
