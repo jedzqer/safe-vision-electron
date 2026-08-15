@@ -106,8 +106,11 @@ npm install --save-dev electron-builder   # 已配置的话可跳过
 
 打包前请确认以下资源已在项目根目录就位（这些文件体积大、不入库，见 `.gitignore`，新克隆后需自行补齐；应用运行时会通过 `locateFile()` 定位）：
 
-- `ffmpeg.exe`、`ffprobe.exe`
-- `model/320n.onnx`（必需）、`model/fashn_human_parser.onnx`（可选）
+> ⚠️ **打包前必须先行下载好以下资源**：它们不会被 `npm install` 自动下载、也不在 git 仓库中（已 gitignore）。若缺失，打包出的应用会因找不到 ffmpeg / 模型而无法工作，请从各自官方渠道获取后放入项目根目录再打包：
+
+- `ffmpeg.exe`、`ffprobe.exe` —— 下载 Windows x64 构建，与 `Safe Vision.exe` 同级（见下方 `asarUnpack` 说明）
+- `model/320n.onnx`（必需）—— NudeNet 检测模型
+- `model/fashn_human_parser.onnx`（可选）—— FASHN 人体分割模型
 
 ### 打包命令
 
@@ -128,6 +131,7 @@ release/
 
 - `model/`、`ffmpeg.exe`、`ffprobe.exe` 与 `assets/` 图标通过 `asarUnpack` 从 app.asar 中拆出：`child_process.spawn` 与 onnxruntime 原生库需要真实文件路径（Electron 的 asar 重定向只作用于 `fs.*`），主进程 `locateFile()` 会自动把 `app.asar` 内路径映射到 `resources/app.asar.unpacked/`。
 - `npmRebuild: false`：onnxruntime-node 是 N-API 预编译产物，无需按 Electron ABI 重新编译。
+- **平台相关二进制按目标机写死**：`build.files` 中的排除规则默认只保留 onnxruntime-node 的 `win32/x64` 原生库（排除了 `darwin/**`、`linux/**`、`win32/arm64/**`，见 `package.json`）。**在其它系统 / 架构上打包时必须同步修改这些规则**，保留目标平台目录——例如 Linux x64 应排除 `darwin/**`、`win32/**`、`linux/arm64/**`；Windows ARM64 应排除 `darwin/**`、`linux/**`、`win32/x64/**`。否则打包产物中缺失本机需要的原生推理库，应用启动时无法加载 ONNX Runtime。
 - 图标源文件位于 `assets/`（`icon.svg` 矢量源、`icon.ico` 多尺寸、`icon.png` 1024px 主图），由 `scripts/generate-icon.ps1` 生成；更换图标后重新打包即可。
 
 ### 常见问题
