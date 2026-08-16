@@ -5,7 +5,7 @@
  * - 探测视频尺寸与帧率（ffprobe 优先，失败回退 ffmpeg stderr 解析）
  * - 逐帧读取原始 RGB24 数据（管道输出）
  * - 启动编码器（管道输入），输出 H.264 + AAC + faststart
- * - 压缩视频（CRF 28 / preset medium）
+ * - 压缩视频（CRF 28 / preset veryfast）
  */
 const { spawn } = require('child_process');
 const fs = require('fs');
@@ -56,18 +56,19 @@ function formatFps(fps) {
 }
 
 /**
- * 探测视频尺寸与帧率。
- * @returns {Promise<{width:number,height:number,fps:number}>}
+ * 探测视频尺寸、帧率与容器声明帧数。
+ * @returns {Promise<{width:number,height:number,fps:number,frames:?number}>}
  */
 async function probeVideo(inputPath, { ffprobePath = 'ffprobe', ffmpegPath = 'ffmpeg', logger = () => {} } = {}) {
   let width = 0;
   let height = 0;
+  let frames = null; // 容器声明的帧数（可能缺失）
 
   try {
     const { stdout } = await runCapture(ffprobePath, [
       '-v', 'error',
       '-select_streams', 'v:0',
-      '-show_entries', 'stream=width,height',
+      '-show_entries', 'stream=width,height,nb_frames',
       '-of', 'csv=s=x:p=0',
       '-i', inputPath,
     ]);
@@ -80,6 +81,10 @@ async function probeVideo(inputPath, { ffprobePath = 'ffprobe', ffmpegPath = 'ff
         width = w;
         height = h;
       }
+      // nb_frames：容器声明的帧数（MP4 通常有；MKV/TS 等可能为 N/A）。
+      // 仅用于解码侧帧数对账（丢帧/错位检测），缺失时保持 null 跳过检查。
+      const nf = parseInt(parts[2], 10);
+      if (Number.isFinite(nf) && nf > 0) frames = nf;
     }
   } catch (e) {
     logger(`[FFPROBE] ffprobe 失败，回退到 ffmpeg: ${e.message}`);
@@ -143,13 +148,13 @@ async function probeVideo(inputPath, { ffprobePath = 'ffprobe', ffmpegPath = 'ff
     fps = 25.0;
   }
 
-  return { width, height, fps };
+  return { width, height, fps, frames };
 }
 
 /**
  * 逐帧读取原始 RGB24（async generator）。
  */
-async function* streamFrames(inputPath, ffmpegPath, { width, height, signal, logger = () => {} } = {}) {
+async function* streamFrames(inputPath, ffmpegPath, { width, height, signal, logger = () => {}, expectedFrames = null } = {}) {
   const frameSize = width * height * 3;
   const args = ['-y', '-i', inputPath, '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-vsync', '0', 'pipe:1'];
 
@@ -214,6 +219,9 @@ async function* streamFrames(inputPath, ffmpegPath, { width, height, signal, log
   if (code !== 0 && !(signal && signal.aborted)) {
     throw new Error(`ffmpeg 读取失败（退出码 ${code}）: ${stderrTail.slice(-1500)}`);
   }
+  if (!(signal && signal.aborted) && expectedFrames && expectedFrames > 0 && index !== expectedFrames) {
+    logger(`[FFMPEG][警告] 帧数对账不一致：实际读取 ${index} 帧，容器声明 ${expectedFrames} 帧。视频可能损坏，输出可能错位。`);
+  }
 }
 
 /**
@@ -242,7 +250,7 @@ function startWriter(outputPath, width, height, fps, inputPath, { ffmpegPath = '
     args.push('-an');
   }
 
-  args.push('-c:v', 'libx264', '-pix_fmt', 'yuv420p');
+  args.push('-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p');
 
   if (preserveAudio) {
     if (audioCopy) {
@@ -361,7 +369,7 @@ async function writeFrames(writer, buffers, { maxPendingFrames = 16, maxPendingB
  *   （可能少于 n）或 null（无剩余帧）。
  *   stop() 终止读取进程并等待泵退出；正常 EOF 后调用为无操作。
  */
-function startFramePrefetcher(inputPath, ffmpegPath, { width, height, signal, maxBufferedFrames = 60, maxBufferedBytes = 64 * 1024 * 1024, logger = () => {} } = {}) {
+function startFramePrefetcher(inputPath, ffmpegPath, { width, height, signal, maxBufferedFrames = 60, maxBufferedBytes = 64 * 1024 * 1024, logger = () => {}, expectedFrames = null } = {}) {
   const frameSize = width * height * 3;
   const args = ['-y', '-i', inputPath, '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-vsync', '0', 'pipe:1'];
 
@@ -512,6 +520,9 @@ function startFramePrefetcher(inputPath, ffmpegPath, { width, height, signal, ma
       if (info.code !== 0) {
         throw new Error(`ffmpeg 读取失败（退出码 ${info.code}）: ${stderrTail.slice(-1500)}`);
       }
+      if (expectedFrames && expectedFrames > 0 && index !== expectedFrames) {
+        logger(`[FFMPEG][警告] 帧数对账不一致：实际读取 ${index} 帧，容器声明 ${expectedFrames} 帧。视频可能损坏，输出可能错位。`);
+      }
       cleanEof = true;
     } catch (err) {
       if (aborted || stopped) {
@@ -571,7 +582,7 @@ function startFramePrefetcher(inputPath, ffmpegPath, { width, height, signal, ma
 }
 
 /**
- * 压缩视频（CRF 28 / preset medium）。
+ * 压缩视频（CRF 28 / preset veryfast）。
  */
 async function compressVideo(inputPath, outputPath, { ffmpegPath = 'ffmpeg', preserveAudio = true, logger = () => {} } = {}) {
   fs.mkdirSync(require('path').dirname(outputPath), { recursive: true });
@@ -579,7 +590,7 @@ async function compressVideo(inputPath, outputPath, { ffmpegPath = 'ffmpeg', pre
     fs.unlinkSync(outputPath);
   }
 
-  const args = ['-y', '-i', inputPath, '-c:v', 'libx264', '-preset', 'medium', '-crf', '28'];
+  const args = ['-y', '-i', inputPath, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '28'];
   if (preserveAudio) {
     // 输入是本次批处理自己生成的 mp4，音频直接流复制，无需重编码
     args.push('-c:a', 'copy');

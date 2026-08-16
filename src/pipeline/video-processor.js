@@ -56,7 +56,7 @@ async function processVideo(options) {
 
   throwIfAborted(signal);
 
-  const { width, height, fps } = await probeVideo(options.inputPath, {
+  const { width, height, fps, frames } = await probeVideo(options.inputPath, {
     ffprobePath: options.ffprobePath || 'ffprobe',
     ffmpegPath: options.ffmpegPath || 'ffmpeg',
     logger,
@@ -117,6 +117,7 @@ async function processVideo(options) {
       signal,
       logger,
       maxBufferedFrames: 2 * skipWindow,
+      expectedFrames: frames,
     });
 
     if (options.optimizeSkip && skipWindow > 1) {
