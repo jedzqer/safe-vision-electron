@@ -18,6 +18,7 @@ node scripts/smoke-test.js     # 单视频端到端（NudeNet DML）
 node scripts/test-batch.js     # 批处理目录结构与压缩
 node scripts/verify-mask.js    # 检测区域遮挡差异数值验证
 node scripts/test-fashn.js     # FASHN 分割 + DML→CPU 回退
+node scripts/test-fashn-mask.js  # FASHN 稀疏 mask × 遮挡风格/反向 集成验证
 ```
 
 ## Prerequisites
@@ -45,12 +46,14 @@ preload.js                             — window.api 暴露
 
 - **onnxruntime-node 1.27**：`inputMetadata` 是**数组** `[{name,...}]`，不是对象映射；feed 必须是 `ort.Tensor` 实例（普通对象会报 "Tensor.location must be a string"）。
 - **DML 回退两层**：会话创建失败（init 阶段）与运行失败（run 阶段，如 FASHN Conv 0x80070057）都会一次性回退 CPU。NudeNet 在本机 DML 正常。
-- **FASHN 分割后处理**：按输出 dims 自适应 H/W（`[1,C,H,W]`），不硬编码；mask 为全帧 `Uint8Array`（0/255），检测框由该类像素包围盒给出。
+- **会话缓存**：`createSession` 按 modelPath+providers+维度覆盖缓存 ONNX 会话（`sessionCache`），批处理跨视频复用；DML 运行失败回退 CPU 时会同步替换缓存条目，避免后续文件重试 DML。`Detector.release()` 不销毁共享会话。
+- **FASHN 分割后处理**：按输出 dims 自适应 H/W（`[1,C,H,W]`），不硬编码；mask 为**稀疏线段表** `maskSegments`（按行 `[x0,x1)` 段，全帧像素坐标，x1 不含），检测框由该类像素包围盒给出。后处理为单遍 argmax（即 maxLogit）+ 单遍 softmax（只对最优类求概率）+ 单遍线段构建。
 - **NudeNet 输出**：`output0 [1,300,6]` end2end 格式（已含 NMS），走 `processEnd2End` 路径。
-- **帧处理**：`-vsync 0` 原始 RGB24 管道读取，按帧尺寸精确切片；组内所有帧应用同一组检测结果后写入编码器（libx264 + aac 192k + faststart，`-shortest`）。
+- **帧处理**：`-vsync 0` 原始 RGB24 管道读取，按帧尺寸精确切片（预分配缓冲 + 游标滑动，避免逐块 `Buffer.concat` 的 O(n²) 重拷）；组内所有帧应用同一组检测结果后写入编码器（libx264 + faststart，`-shortest`）。
+- **音频**：优先流复制（`-c:a copy`，mp4 安全编码白名单经 ffprobe 探测），不安全的编码才重编码为 AAC 192k；批处理压缩同样流复制。
 - **跳帧/优化**：skipWindow 强制奇数；optimizeSkip 时奇数组为锚点，偶数组挂起，与下一锚点 IoU 相似度 ≥0.3 复用结果。
 - **未命中**：单视频删除输出；批处理把原文件移入 `clean/`（时间戳命名）。
-- 批处理输出命名 `yyyyMMdd_HHmmss_fff_原名.mp4`；压缩 CRF 28 / preset medium / aac 128k。
+- 批处理输出命名 `yyyyMMdd_HHmmss_fff_原名.mp4`；压缩 CRF 28 / preset medium / 音频流复制。
 
 ## Conventions
 

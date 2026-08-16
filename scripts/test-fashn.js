@@ -31,13 +31,21 @@ async function main() {
   const dets = await detector.detect({ buffer: first.buffer, width: first.width, height: first.height });
   console.log('FASHN detections:', dets.length, 'in', Date.now() - t0, 'ms');
   for (const d of dets.slice(0, 6)) {
-    console.log(`  ${d.className} score=${d.score.toFixed(3)} box=${JSON.stringify(d.box)} maskLen=${d.mask ? d.mask.length : 0}`);
+    console.log(`  ${d.className} score=${d.score.toFixed(3)} box=${JSON.stringify(d.box)} maskRows=${d.maskSegments ? d.maskSegments.filter((r) => r).length : 0}`);
   }
   if (dets.length > 0) {
-    const m = dets[0].mask;
-    let nonZero = 0;
-    for (let i = 0; i < m.length; i++) if (m[i] !== 0) nonZero++;
-    console.log('mask nonZero pixels:', nonZero, '/', m.length);
+    // 统计稀疏 mask 的命中像素数（与原全帧 mask 的 nonZero 对比用）
+    const segs = dets[0].maskSegments;
+    let pixels = 0;
+    let segments = 0;
+    for (const row of segs) {
+      if (!row) continue;
+      for (const [x0, x1] of row) {
+        pixels += x1 - x0;
+        segments++;
+      }
+    }
+    console.log(`mask rows=${segs.length}, segments=${segments}, pixels=${pixels}`);
   }
   detector.release();
   // 关闭残留 ffmpeg（测试用）

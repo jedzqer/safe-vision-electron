@@ -73,6 +73,8 @@ async function main() {
   console.log('totalAppliedDetections:', result.totalAppliedDetections);
   console.log('output exists:', fs.existsSync(output), 'size:', fs.existsSync(output) ? fs.statSync(output).size : 0);
   console.log('elapsed:', elapsed, 's');
+  // FASHN 探测段遗留的 ffmpeg 读取进程会阻塞事件循环，显式退出
+  process.exit(result.anyDetectionHit ? 0 : 1);
 }
 
 main().catch((e) => {

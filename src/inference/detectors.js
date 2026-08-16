@@ -23,12 +23,30 @@ function loadOrt() {
 }
 
 /**
+ * 会话缓存：按 modelPath + 提供方 + 维度覆盖 复用 ONNX 会话。
+ * 批处理逐文件处理时避免每个视频重复创建会话（DML 初始化可达秒级）。
+ */
+const sessionCache = new Map();
+
+function sessionCacheKey(modelPath, opts = {}) {
+  const providers = (opts.preferredProviders || []).map((p) => String(p).toLowerCase()).join(',');
+  const dims = opts.dimensionOverrides ? JSON.stringify(opts.dimensionOverrides) : '';
+  return `${modelPath}||${providers}||${dims}`;
+}
+
+/**
  * @param {string} modelPath
  * @param {object} opts { preferredProviders?: string[], dimensionOverrides?: object }
- * @returns {{ session: any, provider: string, inputName: string, logger: (m:string)=>void }}
+ * @returns {{ session: any, provider: string, logger: (m:string)=>void }}
  */
 async function createSession(modelPath, opts = {}) {
   const logger = opts.logger || (() => {});
+  const key = sessionCacheKey(modelPath, opts);
+  const cached = sessionCache.get(key);
+  if (cached) {
+    return cached;
+  }
+
   const ortMod = loadOrt();
   const preferred = (opts.preferredProviders || []).map((p) => p.toLowerCase());
 
@@ -40,6 +58,7 @@ async function createSession(modelPath, opts = {}) {
     baseOptions.freeDimensionOverrides = opts.dimensionOverrides;
   }
 
+  let result = null;
   const tryDml = preferred.includes('dml') || preferred.includes('dmlexecutionprovider');
   if (tryDml) {
     try {
@@ -48,15 +67,20 @@ async function createSession(modelPath, opts = {}) {
         executionProviders: ['dml'],
       });
       logger(`[INFER] 已使用 DirectML 加载模型: ${modelPath}`);
-      return { session, provider: 'DirectML' };
+      result = { session, provider: 'DirectML' };
     } catch (e) {
       logger(`[INFER] DirectML 初始化失败，将回退 CPU。原因: ${e.message}`);
     }
   }
 
-  const session = await ortMod.InferenceSession.create(modelPath, baseOptions);
-  logger(`[INFER] 已使用 CPU 加载模型: ${modelPath}`);
-  return { session, provider: 'CPU' };
+  if (!result) {
+    const session = await ortMod.InferenceSession.create(modelPath, baseOptions);
+    logger(`[INFER] 已使用 CPU 加载模型: ${modelPath}`);
+    result = { session, provider: 'CPU' };
+  }
+
+  sessionCache.set(key, result);
+  return result;
 }
 
 /**
@@ -80,6 +104,7 @@ class Detector {
     });
     this.session = session;
     this.provider = provider;
+    // 会话由缓存持有，release() 不销毁共享会话
     // onnxruntime-node 1.27+: inputMetadata 为数组 [{name,isTensor,type,shape}]
     this.inputName = Array.isArray(session.inputMetadata)
       ? session.inputMetadata[0].name
@@ -157,13 +182,21 @@ class Detector {
         } catch {
           // ignore
         }
-        const { session } = await createSession(this.cfg.modelPath, {
+        const created = await createSession(this.cfg.modelPath, {
           preferredProviders: [],
           dimensionOverrides: this.cfg.dimensionOverrides,
           logger: this.logger,
         });
-        this.session = session;
+        this.session = created.session;
         this.provider = 'CPU';
+        // 让后续视频直接复用 CPU 会话，避免每个文件重试 DML
+        sessionCache.set(
+          sessionCacheKey(this.cfg.modelPath, {
+            preferredProviders: this.cfg.preferredProviders,
+            dimensionOverrides: this.cfg.dimensionOverrides,
+          }),
+          created
+        );
         this.logger(`[INFER] 已回退 CPU 执行，模型: ${this.cfg.modelPath}`);
         return await this.session.run({ [this.inputName]: new this.ort.Tensor('float32', inputTensor, inputShape) });
       }
@@ -172,14 +205,8 @@ class Detector {
   }
 
   release() {
-    if (this.session) {
-      try {
-        this.session.release();
-      } catch {
-        // ignore
-      }
-      this.session = null;
-    }
+    // 共享会话归缓存所有，不销毁；仅清引用
+    this.session = null;
   }
 }
 

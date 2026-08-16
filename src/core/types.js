@@ -2,15 +2,16 @@
 
 /**
  * 检测结果类型。
- * mask 为 Uint8Array（0/255，全帧尺寸），仅 FASHN 分割模型产生。
+ * maskSegments 为稀疏线段表（按行 [x0,x1) 段，全帧像素坐标），仅 FASHN 分割模型产生；
+ * 相比全帧 Uint8Array，构建与遮挡应用都只触碰命中像素。
  */
 
 function createBox(x, y, width, height) {
   return { x, y, width, height };
 }
 
-function createDetection(className, score, box, mask = null, maskWidth = 0, maskHeight = 0) {
-  return { className, score, box, mask, maskWidth, maskHeight };
+function createDetection(className, score, box, maskSegments = null, maskWidth = 0, maskHeight = 0) {
+  return { className, score, box, maskSegments, maskWidth, maskHeight };
 }
 
 function clampRect(box, maxWidth, maxHeight) {

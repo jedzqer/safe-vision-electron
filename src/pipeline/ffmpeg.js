@@ -181,13 +181,24 @@ async function* streamFrames(inputPath, ffmpegPath, { width, height, signal, log
   }
 
   let index = 0;
-  let acc = Buffer.alloc(0);
+  // 预分配累积缓冲 + 游标滑动：避免逐块 Buffer.concat 导致的 O(n²) 整段重拷。
+  // 每帧只做一次 frameSize 拷贝（交付出独立帧）+ 一次小块尾部搬移。
+  let acc = Buffer.allocUnsafe(Math.max(frameSize, 1));
+  let filled = 0;
   try {
     for await (const chunk of proc.stdout) {
-      acc = acc.length === 0 ? chunk : Buffer.concat([acc, chunk]);
-      while (acc.length >= frameSize) {
-        const frame = Buffer.from(acc.subarray(0, frameSize));
-        acc = acc.subarray(frameSize);
+      if (acc.length - filled < chunk.length) {
+        const grown = Buffer.allocUnsafe(Math.max(acc.length * 2, filled + chunk.length));
+        acc.copy(grown, 0, 0, filled);
+        acc = grown;
+      }
+      chunk.copy(acc, filled);
+      filled += chunk.length;
+      while (filled >= frameSize) {
+        const frame = Buffer.allocUnsafe(frameSize);
+        acc.copy(frame, 0, 0, frameSize);
+        acc.copyWithin(0, frameSize, filled);
+        filled -= frameSize;
         index++;
         yield { index, width, height, buffer: frame };
       }
@@ -207,8 +218,10 @@ async function* streamFrames(inputPath, ffmpegPath, { width, height, signal, log
 
 /**
  * 启动编码器进程（管道输入原始 RGB24）。
+ * @param {object} opts { ffmpegPath, preserveAudio, audioCopy }
+ *   audioCopy=true 时音频流复制（-c:a copy），false 时重编码为 AAC 192k。
  */
-function startWriter(outputPath, width, height, fps, inputPath, { ffmpegPath = 'ffmpeg', preserveAudio = true } = {}) {
+function startWriter(outputPath, width, height, fps, inputPath, { ffmpegPath = 'ffmpeg', preserveAudio = true, audioCopy = false } = {}) {
   const args = [
     '-y',
     '-f', 'rawvideo',
@@ -232,7 +245,12 @@ function startWriter(outputPath, width, height, fps, inputPath, { ffmpegPath = '
   args.push('-c:v', 'libx264', '-pix_fmt', 'yuv420p');
 
   if (preserveAudio) {
-    args.push('-c:a', 'aac', '-b:a', '192k', '-shortest');
+    if (audioCopy) {
+      args.push('-c:a', 'copy');
+    } else {
+      args.push('-c:a', 'aac', '-b:a', '192k');
+    }
+    args.push('-shortest');
   }
 
   args.push('-movflags', '+faststart', outputPath);
@@ -267,7 +285,8 @@ async function compressVideo(inputPath, outputPath, { ffmpegPath = 'ffmpeg', pre
 
   const args = ['-y', '-i', inputPath, '-c:v', 'libx264', '-preset', 'medium', '-crf', '28'];
   if (preserveAudio) {
-    args.push('-c:a', 'aac', '-b:a', '128k');
+    // 输入是本次批处理自己生成的 mp4，音频直接流复制，无需重编码
+    args.push('-c:a', 'copy');
   } else {
     args.push('-an');
   }
@@ -281,6 +300,37 @@ async function compressVideo(inputPath, outputPath, { ffmpegPath = 'ffmpeg', pre
   }
 }
 
+/** MP4 容器可直接流复制的常见音频编码。 */
+const MP4_SAFE_AUDIO_CODECS = new Set(['aac', 'mp3', 'ac3', 'eac3', 'alac', 'flac', 'opus', 'vorbis', 'dts']);
+
+/**
+ * 探测音频流编码名。无音频流时返回 null。
+ */
+async function probeAudioCodec(inputPath, { ffprobePath = 'ffprobe' } = {}) {
+  try {
+    const { stdout } = await runCapture(ffprobePath, [
+      '-v', 'error',
+      '-select_streams', 'a:0',
+      '-show_entries', 'stream=codec_name',
+      '-of', 'csv=p=0',
+      '-i', inputPath,
+    ]);
+    const name = stdout.trim().split(/\r?\n/)[0];
+    return name || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 音频是否可以直接流复制进 MP4（安全编码白名单）。
+ * 无音频流时返回 false（不影响流程，-map 1:a? 会自动忽略）。
+ */
+async function canCopyAudio(inputPath, { ffprobePath = 'ffprobe' } = {}) {
+  const codec = await probeAudioCodec(inputPath, { ffprobePath });
+  return !!codec && MP4_SAFE_AUDIO_CODECS.has(codec);
+}
+
 module.exports = {
   probeVideo,
   streamFrames,
@@ -289,4 +339,6 @@ module.exports = {
   closeWriter,
   compressVideo,
   formatFps,
+  probeAudioCodec,
+  canCopyAudio,
 };

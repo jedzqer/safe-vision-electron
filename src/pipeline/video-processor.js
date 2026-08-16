@@ -6,7 +6,7 @@
  */
 const fs = require('fs');
 const path = require('path');
-const { probeVideo, streamFrames, startWriter, writeFrame, closeWriter } = require('./ffmpeg');
+const { probeVideo, streamFrames, startWriter, writeFrame, closeWriter, canCopyAudio } = require('./ffmpeg');
 const { applyMask } = require('./mask');
 const { Detector } = require('../inference/detectors');
 const { iou } = require('../core/types');
@@ -70,9 +70,13 @@ async function processVideo(options) {
       `[INFO] 检测器数量: ${detectorObjs.length}, skip_window=${skipWindow}, optimize_skip=${options.optimizeSkip}, reverse_mask=${options.reverseMask}, preserve_audio=${options.preserveAudio !== false}`
     );
 
+    // 音频仅在编码安全时可流复制（省一次重编码）；否则仍重编码为 AAC
+    const audioCopy = options.preserveAudio !== false && (await canCopyAudio(options.inputPath, { ffprobePath: options.ffprobePath || 'ffprobe' }));
+
     writer = startWriter(outputPath, width, height, fps, options.inputPath, {
       ffmpegPath: options.ffmpegPath || 'ffmpeg',
       preserveAudio: options.preserveAudio !== false,
+      audioCopy,
     });
     let writerError = '';
     writer.stderr.on('data', (c) => {
@@ -250,18 +254,22 @@ async function flushPendingGroup(options, detectorObjs, allowedClasses, writer, 
 }
 
 /**
- * 检测一组帧：只取中间帧送入各检测器，汇总并过滤类别。
+ * 检测一组帧：只取中间帧送入各检测器（并行），汇总并过滤类别。
  * @returns {Promise<{anchorFrameIndex:number, detections:Array}>}
  */
 async function detectGroup(groupFrames, detectorObjs, allowedClasses) {
   const middleFrame = groupFrames[Math.floor(groupFrames.length / 2)];
+  const allResults = await Promise.all(
+    detectorObjs.map((detector) =>
+      detector.detect({
+        buffer: middleFrame.buffer,
+        width: middleFrame.width,
+        height: middleFrame.height,
+      })
+    )
+  );
   const allDetections = [];
-  for (const detector of detectorObjs) {
-    const dets = await detector.detect({
-      buffer: middleFrame.buffer,
-      width: middleFrame.width,
-      height: middleFrame.height,
-    });
+  for (const dets of allResults) {
     allDetections.push(...dets);
   }
   return {

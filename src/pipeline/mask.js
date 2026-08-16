@@ -24,7 +24,7 @@ function clamp255(v) {
  * @param {Buffer} frame RGB24
  * @param {number} width
  * @param {number} height
- * @param {Array} detections [{className,score,box,mask?,maskWidth?,maskHeight?}]
+ * @param {Array} detections [{className,score,box,maskSegments?,maskWidth?,maskHeight?}]
  * @param {object} options { maskStyle, mosaicBlockSize=15, blurRadius=12, reverseMask=false }
  */
 function applyMask(frame, width, height, detections, options) {
@@ -36,7 +36,7 @@ function applyMask(frame, width, height, detections, options) {
 
   if (!options.reverseMask) {
     for (const det of detections) {
-      if (det.mask) {
+      if (det.maskSegments) {
         applyStyleWithMask(frame, width, height, det, style, options);
       } else {
         const rect = clampRect(det.box, width, height);
@@ -51,14 +51,24 @@ function applyMask(frame, width, height, detections, options) {
   const original = Buffer.from(frame);
   applyStyle(frame, width, height, { x: 0, y: 0, width, height }, style, options);
 
-  const hasSegmentationMask = detections.some((d) => d.mask);
+  const hasSegmentationMask = detections.some((d) => d.maskSegments);
   if (hasSegmentationMask) {
     const combinedMask = new Uint8Array(width * height);
     for (const det of detections) {
-      if (!det.mask) continue;
-      const len = Math.min(combinedMask.length, det.mask.length);
-      for (let i = 0; i < len; i++) {
-        if (det.mask[i] !== 0) combinedMask[i] = 255;
+      const segments = det.maskSegments;
+      if (!segments) continue;
+      const h = Math.min(segments.length, height);
+      for (let y = 0; y < h; y++) {
+        const row = segments[y];
+        if (!row) continue;
+        const rowBase = y * width;
+        for (let s = 0; s < row.length; s++) {
+          const x0 = row[s][0];
+          const x1 = Math.min(row[s][1], width);
+          for (let x = x0; x < x1; x++) {
+            combinedMask[rowBase + x] = 255;
+          }
+        }
       }
     }
 
@@ -72,7 +82,7 @@ function applyMask(frame, width, height, detections, options) {
     }
 
     for (const det of detections) {
-      if (det.mask) continue;
+      if (det.maskSegments) continue;
       const rect = clampRect(det.box, width, height);
       if (rect.width <= 0 || rect.height <= 0) continue;
       copyRegion(original, frame, width, rect);
@@ -295,19 +305,23 @@ function applySketch(frame, width, rect) {
   writeRegion(frame, width, rect, region);
 }
 
-/** 带分割 mask 的遮挡。 */
+/** 带分割 mask（稀疏线段表）的遮挡。 */
 function applyStyleWithMask(frame, width, height, det, style, options) {
-  const mask = det.mask;
+  const segments = det.maskSegments;
   const maskW = det.maskWidth || width;
   const maskH = det.maskHeight || height;
 
   if (style === MaskStyle.Black) {
-    for (let y = 0; y < Math.min(height, maskH); y++) {
-      const rowOffset = y * maskW;
-      const frameRow = y * width;
-      for (let x = 0; x < Math.min(width, maskW); x++) {
-        if (mask[rowOffset + x] !== 0) {
-          const o = (frameRow + x) * 3;
+    const h = Math.min(segments.length, height);
+    for (let y = 0; y < h; y++) {
+      const row = segments[y];
+      if (!row) continue;
+      const rowBase = y * width;
+      for (let s = 0; s < row.length; s++) {
+        const x0 = row[s][0];
+        const x1 = Math.min(row[s][1], width);
+        for (let x = x0; x < x1; x++) {
+          const o = (rowBase + x) * 3;
           frame[o] = 0;
           frame[o + 1] = 0;
           frame[o + 2] = 0;
@@ -326,12 +340,17 @@ function applyStyleWithMask(frame, width, height, det, style, options) {
   const region = extractRegion(frame, width, rect);
   applyStyle(region, rect.width, rect.height, { x: 0, y: 0, width: rect.width, height: rect.height }, style, options);
 
-  for (let y = rect.y; y < rect.y + rect.height; y++) {
-    const rowOffset = y * maskW;
+  const h = Math.min(segments.length, height);
+  for (let y = rect.y; y < rect.y + rect.height && y < h; y++) {
+    const row = segments[y];
+    if (!row) continue;
     const effectRow = (y - rect.y) * rect.width;
-    for (let x = rect.x; x < rect.x + rect.width; x++) {
-      if (x < maskW && rowOffset + x < mask.length && mask[rowOffset + x] !== 0) {
-        const fo = (y * width + x) * 3;
+    const frameRow = y * width;
+    for (let s = 0; s < row.length; s++) {
+      const x0 = Math.max(rect.x, row[s][0]);
+      const x1 = Math.min(rect.x + rect.width, row[s][1], maskW);
+      for (let x = x0; x < x1; x++) {
+        const fo = (frameRow + x) * 3;
         const eo = (effectRow + (x - rect.x)) * 3;
         frame[fo] = region[eo];
         frame[fo + 1] = region[eo + 1];
