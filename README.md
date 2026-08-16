@@ -116,6 +116,18 @@ npm install --save-dev electron-builder   # 已配置的话可跳过
 - `model/320n.onnx`（必需）—— NudeNet 检测模型
 - `model/fashn_human_parser.onnx`（可选）—— FASHN 人体分割模型
 
+### 修改版本号
+
+版本号唯一权威来源是 `package.json` 顶部的 `version` 字段（当前 `1.0.0`）。electron-builder 打包时自动读取它，用于生成安装包文件名（`SafeVision-<版本>-Setup.exe`）与安装包/应用元数据。**发版前只需修改这一处**：
+
+```powershell
+npm version patch   # 1.0.0 → 1.0.1（自动同步 package-lock.json）
+npm version minor   # 1.0.0 → 1.1.0
+npm version major   # 1.0.0 → 2.0.0
+```
+
+或手动编辑 `package.json` 的 `version` 字段（此时记得同步更新 `package-lock.json` 顶部的 `version`）。改完执行 `npm run dist` 即产出对应版本号的安装包。
+
 ### 打包命令
 
 ```powershell
@@ -128,7 +140,7 @@ npm run dist    # 生成 NSIS 安装包与免安装版
 ```text
 release/
 ├── win-unpacked/                 # 免安装绿色版（直接运行 Safe Vision.exe）
-└── SafeVision-1.0.0-Setup.exe    # NSIS 安装包（可选安装目录、桌面/开始菜单快捷方式）
+└── SafeVision-<版本>-Setup.exe    # NSIS 安装包（可选安装目录、桌面/开始菜单快捷方式；文件名版本号取自 package.json）
 ```
 
 ### 打包要点

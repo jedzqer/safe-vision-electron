@@ -85,8 +85,8 @@ button {
     width: 30px;
     height: 30px;
     border-radius: 10px;
-    background: linear-gradient(160deg, #12b27f, #0e7c5c 55%, #0a5842);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 2px 8px rgba(10, 88, 66, 0.28);
+    background: linear-gradient(160deg, #2a2a35, #1f1f29 55%, #14141b);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 2px 8px rgba(0, 0, 0, 0.35);
     flex-shrink: 0;
 }
 
