@@ -13,6 +13,18 @@ function extractFrame(videoPath, frameIndex, outFile) {
   if (res.status !== 0) throw new Error('extract failed: ' + (res.stderr || '').toString().slice(-500));
 }
 
+/** 用 ffprobe 读取视频尺寸（避免硬编码测试视频分辨率）。 */
+function probeSize(videoPath) {
+  const ffprobe = path.join(__dirname, '..', 'ffprobe.exe');
+  const res = spawnSync(ffprobe, ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=s=x:p=0', '-i', videoPath], { encoding: 'utf8' });
+  if (res.status !== 0) throw new Error('probe failed: ' + (res.stderr || '').toString().slice(-300));
+  const [w, h] = res.stdout.trim().split('x').map(Number);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
+    throw new Error('无法解析视频尺寸: ' + res.stdout.trim());
+  }
+  return { width: w, height: h };
+}
+
 async function detectOnBuffer(buffer, width, height) {
   const size = 320;
   const meta = nudenetPrepare(buffer, width, height, size);
@@ -41,7 +53,7 @@ async function main() {
   extractFrame(masked, frameIndex, b);
   const fa = fs.readFileSync(a);
   const fb = fs.readFileSync(b);
-  const width = 368, height = 816;
+  const { width, height } = probeSize(orig);
 
   // 用原始帧检测（管线在组中间帧检测，此处近似）
   const dets = await detectOnBuffer(fa, width, height);

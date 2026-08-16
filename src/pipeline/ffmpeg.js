@@ -9,13 +9,7 @@
  */
 const { spawn } = require('child_process');
 const fs = require('fs');
-
-function makeCancelledError() {
-  const err = new Error('已取消');
-  err.name = 'AbortError';
-  err.cancelled = true;
-  return err;
-}
+const { createAbortError } = require('../core/errors');
 
 function runCapture(bin, args, timeoutMs = 30000) {
   return new Promise((resolve, reject) => {
@@ -152,79 +146,6 @@ async function probeVideo(inputPath, { ffprobePath = 'ffprobe', ffmpegPath = 'ff
 }
 
 /**
- * 逐帧读取原始 RGB24（async generator）。
- */
-async function* streamFrames(inputPath, ffmpegPath, { width, height, signal, logger = () => {}, expectedFrames = null } = {}) {
-  const frameSize = width * height * 3;
-  const args = ['-y', '-i', inputPath, '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-vsync', '0', 'pipe:1'];
-
-  const proc = spawn(ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
-
-  let stderrTail = '';
-  proc.stderr.on('data', (c) => {
-    stderrTail = (stderrTail + c.toString()).slice(-8000);
-  });
-
-  const exitPromise = new Promise((resolve, reject) => {
-    proc.once('error', reject);
-    proc.once('close', (code) => resolve(code));
-  });
-
-  const onAbort = () => {
-    try {
-      proc.kill();
-    } catch {
-      // ignore
-    }
-  };
-  if (signal) {
-    if (signal.aborted) {
-      proc.kill();
-      throw makeCancelledError();
-    }
-    signal.addEventListener('abort', onAbort, { once: true });
-  }
-
-  let index = 0;
-  // 预分配累积缓冲 + 游标滑动：避免逐块 Buffer.concat 导致的 O(n²) 整段重拷。
-  // 每帧只做一次 frameSize 拷贝（交付出独立帧）+ 一次小块尾部搬移。
-  let acc = Buffer.allocUnsafe(Math.max(frameSize, 1));
-  let filled = 0;
-  try {
-    for await (const chunk of proc.stdout) {
-      if (acc.length - filled < chunk.length) {
-        const grown = Buffer.allocUnsafe(Math.max(acc.length * 2, filled + chunk.length));
-        acc.copy(grown, 0, 0, filled);
-        acc = grown;
-      }
-      chunk.copy(acc, filled);
-      filled += chunk.length;
-      while (filled >= frameSize) {
-        const frame = Buffer.allocUnsafe(frameSize);
-        acc.copy(frame, 0, 0, frameSize);
-        acc.copyWithin(0, frameSize, filled);
-        filled -= frameSize;
-        index++;
-        yield { index, width, height, buffer: frame };
-      }
-      if (signal && signal.aborted) {
-        throw makeCancelledError();
-      }
-    }
-  } finally {
-    if (signal) signal.removeEventListener('abort', onAbort);
-  }
-
-  const code = await exitPromise;
-  if (code !== 0 && !(signal && signal.aborted)) {
-    throw new Error(`ffmpeg 读取失败（退出码 ${code}）: ${stderrTail.slice(-1500)}`);
-  }
-  if (!(signal && signal.aborted) && expectedFrames && expectedFrames > 0 && index !== expectedFrames) {
-    logger(`[FFMPEG][警告] 帧数对账不一致：实际读取 ${index} 帧，容器声明 ${expectedFrames} 帧。视频可能损坏，输出可能错位。`);
-  }
-}
-
-/**
  * 启动编码器进程（管道输入原始 RGB24）。
  * @param {object} opts { ffmpegPath, preserveAudio, audioCopy }
  *   audioCopy=true 时音频流复制（-c:a copy），false 时重编码为 AAC 192k。
@@ -267,15 +188,6 @@ function startWriter(outputPath, width, height, fps, inputPath, { ffmpegPath = '
   return proc;
 }
 
-function writeFrame(writer, buffer) {
-  return new Promise((resolve, reject) => {
-    writer.stdin.write(buffer, (err) => {
-      if (err) reject(err);
-      else resolve();
-    });
-  });
-}
-
 function closeWriter(writer) {
   return new Promise((resolve) => {
     writer.stdin.end(() => resolve());
@@ -296,11 +208,14 @@ function closeWriter(writer) {
  * @param {number} [opts.maxPendingBytes=32*1024*1024] 未完成写字节上限
  * @param {AbortSignal} [opts.signal] 取消信号（写前检查）
  */
+// 已挂 EPIPE 守卫的 writer（WeakSet 避免在进程对象上挂私有属性）
+const epipeGuardedWriters = new WeakSet();
+
 async function writeFrames(writer, buffers, { maxPendingFrames = 16, maxPendingBytes = 32 * 1024 * 1024, signal } = {}) {
   // stdin 断开（编码器进程死亡 → EPIPE）时，流会 emit 'error'；无监听会以
   // uncaught 'error' 崩溃进程。真实错误仍会经 write 回调的 err 传播。
-  if (!writer.__sfWriteErrorGuard) {
-    writer.__sfWriteErrorGuard = true;
+  if (!epipeGuardedWriters.has(writer)) {
+    epipeGuardedWriters.add(writer);
     writer.stdin.on('error', () => {});
   }
 
@@ -337,10 +252,7 @@ async function writeFrames(writer, buffers, { maxPendingFrames = 16, maxPendingB
 
   for (const buf of buffers) {
     if (signal && signal.aborted) {
-      const err = new Error('已取消');
-      err.name = 'AbortError';
-      err.cancelled = true;
-      throw err;
+      throw createAbortError('已取消');
     }
     completions.push(writeOne(buf));
     if (pendingFrames >= maxPendingFrames || pendingBytes >= maxPendingBytes) {
@@ -395,12 +307,7 @@ function startFramePrefetcher(inputPath, ffmpegPath, { width, height, signal, ma
   let stopped = false; // stop() 触发
   const waiters = []; // {type:'group'|'space', want?, resolve, reject}
 
-  const makeAbort = () => {
-    const err = new Error('已取消');
-    err.name = 'AbortError';
-    err.cancelled = true;
-    return err;
-  };
+  const makeAbort = () => createAbortError('已取消');
 
   const isFull = () => queue.length >= maxBufferedFrames || queuedBytes >= maxBufferedBytes;
 
@@ -484,7 +391,7 @@ function startFramePrefetcher(inputPath, ffmpegPath, { width, height, signal, ma
   }
 
   const pump = (async () => {
-    // 预分配累积缓冲 + 游标滑动（与 streamFrames 相同的 O(n) 策略）
+    // 预分配累积缓冲 + 游标滑动（O(n) 策略：每帧一次 frameSize 拷贝 + 一次小块尾部搬移）
     let acc = Buffer.allocUnsafe(Math.max(frameSize, 1));
     let filled = 0;
     let index = 0;
@@ -640,10 +547,8 @@ async function canCopyAudio(inputPath, { ffprobePath = 'ffprobe' } = {}) {
 
 module.exports = {
   probeVideo,
-  streamFrames,
   startFramePrefetcher,
   startWriter,
-  writeFrame,
   writeFrames,
   closeWriter,
   compressVideo,

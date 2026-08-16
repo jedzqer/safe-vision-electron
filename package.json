@@ -5,6 +5,9 @@
   "main": "main.js",
   "author": "safe-vision",
   "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
   "scripts": {
     "start": "electron .",
     "smoke": "electron . --smoke-test",
@@ -65,5 +68,10 @@
   "devDependencies": {
     "electron": "^43.4.0",
     "electron-builder": "^26.15.3"
+  },
+  "allowScripts": {
+    "electron@43.4.0": true,
+    "electron-winstaller@5.4.0": true,
+    "onnxruntime-node@1.27.0": true
   }
 }

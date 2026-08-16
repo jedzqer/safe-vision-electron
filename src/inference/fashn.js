@@ -5,7 +5,8 @@
  * 按实际输出维度自适应（H/W 从输出 shape 读取），避免硬编码尺寸导致的宽高互换问题。
  *
  * 优化：
- * - 逐像素扫描从 4~5 遍压缩到 2 遍（argmax 即 maxLogit；softmax 只对最优类求概率）。
+ * - 逐像素扫描共 3 遍：argmax（即 maxLogit）→ softmax 只对最优类求概率 → 稀疏线段构建；
+ *   相比逐类全扫描（C 遍 softmax + 每类独立 bounding box 扫描）大幅减少访存。
  * - mask 从全帧 Uint8Array 改为稀疏线段表 maskSegments（按行 [x0,x1) 段，全帧像素坐标），
  *   构建与遮挡应用都只触碰命中像素，不再整帧扫描。
  */

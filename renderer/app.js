@@ -4,52 +4,10 @@
  * Safe Vision — 渲染进程逻辑。
  * 状态机 + IPC 调用。
  * 内置标题栏（窗口管理）、悬浮标签系统（工作台 / 结果预览 / 设置）、统一日志。
+ *
+ * 标签目录单一数据源：NudeNet / FASHN 目录与默认值由主进程经 app:info 下发
+ * （src/core/labels.js），渲染层不再内嵌副本。
  */
-
-const NUDENET_CATALOG = [
-  { value: 'FEMALE_GENITALIA_COVERED', display: '女性生殖器（遮挡）', modelType: 'nudenet' },
-  { value: 'FACE_FEMALE', display: '女性面部', modelType: 'nudenet' },
-  { value: 'BUTTOCKS_EXPOSED', display: '臀部（裸露）', modelType: 'nudenet' },
-  { value: 'FEMALE_BREAST_EXPOSED', display: '女性胸部（裸露）', modelType: 'nudenet' },
-  { value: 'FEMALE_GENITALIA_EXPOSED', display: '女性生殖器（裸露）', modelType: 'nudenet' },
-  { value: 'MALE_BREAST_EXPOSED', display: '男性胸部（裸露）', modelType: 'nudenet' },
-  { value: 'ANUS_EXPOSED', display: '肛门（裸露）', modelType: 'nudenet' },
-  { value: 'FEET_EXPOSED', display: '脚部（裸露）', modelType: 'nudenet' },
-  { value: 'BELLY_COVERED', display: '腹部（遮挡）', modelType: 'nudenet' },
-  { value: 'FEET_COVERED', display: '脚部（遮挡）', modelType: 'nudenet' },
-  { value: 'ARMPITS_COVERED', display: '腋下（遮挡）', modelType: 'nudenet' },
-  { value: 'ARMPITS_EXPOSED', display: '腋下（裸露）', modelType: 'nudenet' },
-  { value: 'FACE_MALE', display: '男性面部', modelType: 'nudenet' },
-  { value: 'BELLY_EXPOSED', display: '腹部（裸露）', modelType: 'nudenet' },
-  { value: 'MALE_GENITALIA_EXPOSED', display: '男性生殖器（裸露）', modelType: 'nudenet' },
-  { value: 'ANUS_COVERED', display: '肛门（遮挡）', modelType: 'nudenet' },
-  { value: 'FEMALE_BREAST_COVERED', display: '女性胸部（遮挡）', modelType: 'nudenet' },
-  { value: 'BUTTOCKS_COVERED', display: '臀部（遮挡）', modelType: 'nudenet' },
-];
-
-const FASHN_CATALOG = [
-  { value: 'background', display: '背景', modelType: 'fashn' },
-  { value: 'face', display: '面部', modelType: 'fashn' },
-  { value: 'hair', display: '头发', modelType: 'fashn' },
-  { value: 'top', display: '上衣', modelType: 'fashn' },
-  { value: 'dress', display: '连衣裙', modelType: 'fashn' },
-  { value: 'skirt', display: '裙子', modelType: 'fashn' },
-  { value: 'pants', display: '裤子', modelType: 'fashn' },
-  { value: 'belt', display: '腰带', modelType: 'fashn' },
-  { value: 'bag', display: '包', modelType: 'fashn' },
-  { value: 'hat', display: '帽子', modelType: 'fashn' },
-  { value: 'scarf', display: '围巾', modelType: 'fashn' },
-  { value: 'glasses', display: '眼镜', modelType: 'fashn' },
-  { value: 'arms', display: '手臂', modelType: 'fashn' },
-  { value: 'hands', display: '手', modelType: 'fashn' },
-  { value: 'legs', display: '腿', modelType: 'fashn' },
-  { value: 'feet', display: '脚', modelType: 'fashn' },
-  { value: 'torso', display: '躯干', modelType: 'fashn' },
-  { value: 'jewelry', display: '首饰', modelType: 'fashn' },
-];
-
-const NUDENET_DEFAULTS = new Set(['FACE_FEMALE', 'FEMALE_GENITALIA_EXPOSED', 'FEMALE_BREAST_EXPOSED']);
-const FASHN_DEFAULTS = new Set(['face', 'torso', 'arms', 'hands', 'legs', 'feet']);
 
 const MASK_CHOICES = {
   single: [
@@ -162,6 +120,7 @@ const state = {
     compressOutput: true,
   },
   labels: [],
+  labelDefaults: null, // { nudenet: Set, fashn: Set }，来自 app:info
   busy: false,
   cancelled: false,
   statusTitle: '待处理',
@@ -641,9 +600,10 @@ async function copyError() {
 
 // ---------- 标签工具 ----------
 function applyDefaultLabels() {
+  if (!state.labelDefaults) return;
   for (const label of state.labels) {
-    const defaults = label.modelType === 'fashn' ? FASHN_DEFAULTS : NUDENET_DEFAULTS;
-    label.selected = defaults.has(label.value);
+    const defaults = state.labelDefaults[label.modelType];
+    if (defaults) label.selected = defaults.has(label.value);
   }
   renderLabels();
   addLog('已恢复默认标签。');
@@ -823,11 +783,6 @@ function openAnyDialog() {
 
 // ---------- 初始化 ----------
 async function init() {
-  state.labels = [
-    ...NUDENET_CATALOG.map((l) => ({ ...l, selected: NUDENET_DEFAULTS.has(l.value) })),
-    ...FASHN_CATALOG.map((l) => ({ ...l, selected: FASHN_DEFAULTS.has(l.value) })),
-  ];
-
   setupWindowControls();
   setupEvents();
   setupDragAndDrop();
@@ -835,6 +790,19 @@ async function init() {
   try {
     state.info = await window.api.getInfo();
     if (state.info) {
+      const L = state.info.labels;
+      if (L && Array.isArray(L.nudenet) && Array.isArray(L.fashn)) {
+        state.labelDefaults = {
+          nudenet: new Set(L.nudenetDefaults || []),
+          fashn: new Set(L.fashnDefaults || []),
+        };
+        state.labels = [
+          ...L.nudenet.map((l) => ({ ...l, selected: state.labelDefaults.nudenet.has(l.value) })),
+          ...L.fashn.map((l) => ({ ...l, selected: state.labelDefaults.fashn.has(l.value) })),
+        ];
+      } else {
+        addLog('[WARN] 主进程未返回标签目录，标签选择不可用。');
+      }
       const modelLine = `模型: NudeNet ${state.info.models.nudenet ? '✓' : '✗'} · FASHN ${state.info.models.fashn ? '✓' : '✗'}`;
       const ffmpegLine = `ffmpeg: ${state.info.ffmpegPath}\nffprobe: ${state.info.ffprobePath}`;
       const versionLine = `运行环境: Electron ${state.info.versions.electron} · Node ${state.info.versions.node} · Chromium ${state.info.versions.chrome}`;

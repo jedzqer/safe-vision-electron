@@ -33,12 +33,15 @@ async function main() {
     }, logger);
     await d.init();
     const { width, height, fps } = await require('../src/pipeline/ffmpeg').probeVideo(input, { ffmpegPath: path.join(root, 'ffmpeg.exe'), ffprobePath: path.join(root, 'ffprobe.exe'), logger });
-    const frames = require('../src/pipeline/ffmpeg').streamFrames(input, path.join(root, 'ffmpeg.exe'), { width, height });
-    const first = (await frames.next()).value;
-    console.log('first frame:', first.index, first.width, 'x', first.height);
-    const dets = await d.detect({ buffer: first.buffer, width: first.width, height: first.height });
-    console.log('FASHN detections:', dets.length, 'classes:', dets.map((x) => x.className).join(','));
-    console.log('FASHN sample box:', dets.length ? JSON.stringify(dets[0].box) : '-');
+    const prefetcher = require('../src/pipeline/ffmpeg').startFramePrefetcher(input, path.join(root, 'ffmpeg.exe'), { width, height });
+    const first = (await prefetcher.readGroup(1))[0];
+    console.log('first frame:', first && first.index, first && first.width, 'x', first && first.height);
+    if (first) {
+      const dets = await d.detect({ buffer: first.buffer, width: first.width, height: first.height });
+      console.log('FASHN detections:', dets.length, 'classes:', dets.map((x) => x.className).join(','));
+      console.log('FASHN sample box:', dets.length ? JSON.stringify(dets[0].box) : '-');
+    }
+    await prefetcher.stop();
     d.release();
   } catch (e) {
     console.log('FASHN probe failed:', e.message);
@@ -73,7 +76,6 @@ async function main() {
   console.log('totalAppliedDetections:', result.totalAppliedDetections);
   console.log('output exists:', fs.existsSync(output), 'size:', fs.existsSync(output) ? fs.statSync(output).size : 0);
   console.log('elapsed:', elapsed, 's');
-  // FASHN 探测段遗留的 ffmpeg 读取进程会阻塞事件循环，显式退出
   process.exit(result.anyDetectionHit ? 0 : 1);
 }
 

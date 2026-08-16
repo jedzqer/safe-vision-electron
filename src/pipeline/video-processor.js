@@ -19,16 +19,9 @@ const {
 const { applyMask } = require('./mask');
 const { Detector } = require('../inference/detectors');
 const { iou } = require('../core/types');
+const { createAbortError } = require('../core/errors');
 
 const SIMILARITY_THRESHOLD = 0.3;
-
-class AbortError extends Error {
-  constructor() {
-    super('处理已取消');
-    this.name = 'AbortError';
-    this.cancelled = true;
-  }
-}
 
 /**
  * 处理单个视频。
@@ -176,7 +169,7 @@ async function processVideo(options) {
 
 function throwIfAborted(signal) {
   if (signal && signal.aborted) {
-    throw new AbortError();
+    throw createAbortError('处理已取消');
   }
 }
 
@@ -428,4 +421,4 @@ function addDirectionalSimilarity(scores, source, target) {
   }
 }
 
-module.exports = { processVideo, AbortError, MaskStyle: require('./mask').MaskStyle };
+module.exports = { processVideo, MaskStyle: require('./mask').MaskStyle };

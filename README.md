@@ -14,7 +14,7 @@
 - **反向遮挡**：默认遮挡检测区域，开启后改为遮挡其余区域（只保留目标可见）
 - **跳帧窗口** `1|3|5|7` 与**自适应跳帧**（相邻帧组画面相似时复用检测结果）
 - **单视频处理**：未命中时自动删除输出文件
-- **批处理**：`input → output / clean / compressed` 目录结构，支持 `random` 遮挡模式与 `--seed` 等价固定种子、处理后可压缩（CRF 28）
+- **批处理**：`input → output / clean / compressed` 目录结构，支持 `random` 遮挡模式（可传固定种子复现，种子为编程接口参数）、处理后可压缩（CRF 28）
 - **中文桌面工作台**：拖拽文件/文件夹、路径输入、标签多选过滤、实时状态与日志（写本地日志文件）
 - 输出 H.264 + AAC + faststart MP4，保留原音轨可选
 
@@ -31,6 +31,8 @@ cd C:\Users\jed\safe-vision
 npm install
 npm start
 ```
+
+依赖按 Electron 官方标准声明在 `package.json`：`electron` / `electron-builder` 为 devDependencies（打包工具，版本由 electron-builder 自动读取），`onnxruntime-node` 为 dependencies（运行时必需）。本地安装即可，无需全局安装。
 
 启动后：
 
@@ -79,7 +81,7 @@ safe-vision/
 ├── model/                      # ONNX 模型（不入库）
 ├── assets/                     # 应用图标（icon.svg 源文件 / icon.ico / icon.png）
 ├── ffmpeg.exe / ffprobe.exe    # 二进制工具（不入库）
-└── scripts/                    # 开发期自检/验证脚本（smoke-test、generate-icon 等）
+└── scripts/                    # 开发期自检/验证脚本（smoke-test 等）
 ```
 
 ## 验证
@@ -87,10 +89,12 @@ safe-vision/
 仓库自带开发期验证脚本（`scripts/`）：
 
 ```powershell
-node scripts/smoke-test.js    # 端到端单视频管线
-node scripts/test-batch.js    # 批处理目录结构
+node scripts/smoke-test.js    # 端到端单视频管线（含 FASHN DML→CPU 回退探测）
+node scripts/test-batch.js    # 批处理目录结构与压缩
+node scripts/test-clean.js    # 批处理未命中 → clean 路径
 node scripts/verify-mask.js   # 检测区域遮挡差异验证
-npx electron . --smoke-test   # 应用启动 + IPC 全链路
+node scripts/self-check.js    # 环境自检：模型/推理/ffmpeg 管道（秒级）
+npm run smoke                 # 应用启动 + IPC 全链路（electron 为本地 devDependency）
 ```
 
 ## 打包发布
@@ -132,7 +136,7 @@ release/
 - `model/`、`ffmpeg.exe`、`ffprobe.exe` 与 `assets/` 图标通过 `asarUnpack` 从 app.asar 中拆出：`child_process.spawn` 与 onnxruntime 原生库需要真实文件路径（Electron 的 asar 重定向只作用于 `fs.*`），主进程 `locateFile()` 会自动把 `app.asar` 内路径映射到 `resources/app.asar.unpacked/`。
 - `npmRebuild: false`：onnxruntime-node 是 N-API 预编译产物，无需按 Electron ABI 重新编译。
 - **平台相关二进制按目标机写死**：`build.files` 中的排除规则默认只保留 onnxruntime-node 的 `win32/x64` 原生库（排除了 `darwin/**`、`linux/**`、`win32/arm64/**`，见 `package.json`）。**在其它系统 / 架构上打包时必须同步修改这些规则**，保留目标平台目录——例如 Linux x64 应排除 `darwin/**`、`win32/**`、`linux/arm64/**`；Windows ARM64 应排除 `darwin/**`、`linux/**`、`win32/x64/**`。否则打包产物中缺失本机需要的原生推理库，应用启动时无法加载 ONNX Runtime。
-- 图标源文件位于 `assets/`（`icon.svg` 矢量源、`icon.ico` 多尺寸、`icon.png` 1024px 主图），由 `scripts/generate-icon.ps1` 生成；更换图标后重新打包即可。
+- 图标源文件位于 `assets/`（`icon.svg` 矢量源、`icon.ico` 多尺寸、`icon.png` 1024px 主图），由 `scripts/render-icons.ps1`（Edge/Chrome 无头渲染 SVG→PNG 各尺寸）与 `scripts/build-ico.js`（PNG→ICO 打包）生成；更换图标后重新打包即可。
 
 ### 常见问题
 

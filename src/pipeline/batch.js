@@ -8,6 +8,7 @@ const fs = require('fs');
 const path = require('path');
 const { processVideo } = require('./video-processor');
 const { compressVideo } = require('./ffmpeg');
+const { createAbortError } = require('../core/errors');
 
 const SUPPORTED_EXTENSIONS = ['.mp4', '.avi', '.mov', '.mkv', '.flv', '.wmv'];
 const MASK_STYLES = ['black', 'mosaic', 'blur', 'sketch'];
@@ -89,9 +90,13 @@ async function runBatch(options) {
   }
 
   const workspace = resolveWorkspaceDir(inputDir, options.workspaceDirectory);
-  const outputDir = fs.mkdirSync(path.join(workspace, 'output'), { recursive: true });
-  const cleanDir = fs.mkdirSync(path.join(workspace, 'clean'), { recursive: true });
-  const compressedDir = fs.mkdirSync(path.join(workspace, 'compressed'), { recursive: true });
+  // 注意：fs.mkdirSync 的返回值在 Windows 上可能带 \\?\ 前缀，统一 path.resolve 归一后再使用
+  const outputDir = path.resolve(workspace, 'output');
+  const cleanDir = path.resolve(workspace, 'clean');
+  const compressedDir = path.resolve(workspace, 'compressed');
+  fs.mkdirSync(outputDir, { recursive: true });
+  fs.mkdirSync(cleanDir, { recursive: true });
+  fs.mkdirSync(compressedDir, { recursive: true });
 
   const seed = options.seed;
   const random = seed !== undefined && seed !== null ? makeSeededRandom(seed) : Math.random;
@@ -115,7 +120,7 @@ async function runBatch(options) {
 
   for (let i = 0; i < files.length; i++) {
     if (signal && signal.aborted) {
-      throw new Error('批处理已取消');
+      throw createAbortError('批处理已取消');
     }
 
     const input = files[i];

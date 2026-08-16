@@ -6,19 +6,23 @@ Electron 视频内容检测与遮挡桌面应用。无 CLI，一体化应用。
 
 ```powershell
 cd C:\Users\jed\safe-vision
-npm install          # 安装 electron + onnxruntime-node
+npm install          # 安装 electron + electron-builder（devDependencies）+ onnxruntime-node
 npm start            # 启动桌面应用
 npm run smoke        # 无头自检：加载渲染进程并通过 IPC 处理测试视频后退出
 ```
 
+依赖按 Electron 官方标准声明在 `package.json`：`electron`、`electron-builder` 为 devDependencies（打包/开发工具，版本由 electron-builder 自动从 devDependencies 读取），`onnxruntime-node` 为 dependencies（运行时必需，打包时随安装包分发）。本地安装即可，无需全局安装。
+
 开发期验证脚本（`scripts/`，直接 `node` 运行，不走 Electron）：
 
 ```powershell
-node scripts/smoke-test.js     # 单视频端到端（NudeNet DML）
+node scripts/smoke-test.js     # 单视频端到端（NudeNet DML + FASHN 回退探测）
 node scripts/test-batch.js     # 批处理目录结构与压缩
+node scripts/test-clean.js     # 批处理未命中 → clean 路径
 node scripts/verify-mask.js    # 检测区域遮挡差异数值验证
 node scripts/test-fashn.js     # FASHN 分割 + DML→CPU 回退
 node scripts/test-fashn-mask.js  # FASHN 稀疏 mask × 遮挡风格/反向 集成验证
+node scripts/self-check.js     # 环境自检：模型/推理/ffmpeg 管道（秒级，失败非零退出）
 ```
 
 ## Prerequisites
@@ -59,5 +63,5 @@ preload.js                             — window.api 暴露
 
 - 界面与日志全中文。
 - 日志写入 `%APPDATA%\safe-vision\logs\log_YYYYMMDD.txt`，同时推送到渲染进程 `job:log` 事件。
-- 取消：主进程持有 `AbortController`，IPC `video:cancel` 触发；取消错误统一 `{name:'AbortError', cancelled:true}`（跨 IPC 仍可识别）。
+- 取消：主进程持有 `AbortController`，IPC `video:cancel` 触发；取消错误统一 `{name:'AbortError', cancelled:true}`（`src/core/errors.js` 的 `createAbortError()`，含批处理循环取消，跨 IPC 仍可识别）。
 - 模型/ffmpeg 二进制不入库（.gitignore）。

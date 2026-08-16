@@ -2,7 +2,7 @@
 // 验证 FASHN 模型：CPU 推理 + 输出维度 + 分割结果
 const path = require('path');
 const { Detector } = require('../src/inference/detectors');
-const { streamFrames, probeVideo } = require('../src/pipeline/ffmpeg');
+const { startFramePrefetcher, probeVideo } = require('../src/pipeline/ffmpeg');
 
 async function main() {
   const root = path.join(__dirname, '..');
@@ -23,8 +23,8 @@ async function main() {
   await detector.init();
 
   const { width, height } = await probeVideo(input, { ffmpegPath: path.join(root, 'ffmpeg.exe'), ffprobePath: path.join(root, 'ffprobe.exe'), logger });
-  const frames = streamFrames(input, path.join(root, 'ffmpeg.exe'), { width, height });
-  const first = (await frames.next()).value;
+  const prefetcher = startFramePrefetcher(input, path.join(root, 'ffmpeg.exe'), { width, height });
+  const first = (await prefetcher.readGroup(1))[0];
   console.log('frame:', first.width, 'x', first.height);
 
   const t0 = Date.now();
@@ -47,9 +47,8 @@ async function main() {
     }
     console.log(`mask rows=${segs.length}, segments=${segments}, pixels=${pixels}`);
   }
+  await prefetcher.stop();
   detector.release();
-  // 关闭残留 ffmpeg（测试用）
-  await frames.return && null;
   process.exit(0);
 }
 

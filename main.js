@@ -16,6 +16,10 @@ const {
   isFashnLabel,
   NUDENET_LABELS,
   FASHN_LABELS,
+  NUDENET_CATALOG,
+  FASHN_CATALOG,
+  NUDENET_DEFAULT_SELECTED,
+  FASHN_DEFAULT_SELECTED,
 } = require('./src/core/labels');
 
 let mainWindow = null;
@@ -41,11 +45,7 @@ function toRealPath(p) {
 }
 
 function locateFile(relativePath) {
-  const candidates = [
-    path.join(appRoot(), relativePath),
-    path.join(process.cwd(), relativePath),
-  ];
-  // 向上逐级查找
+  // 从应用目录开始向上逐级查找（打包后 app.asar 内的路径会映射到 app.asar.unpacked）
   let dir = appRoot();
   while (true) {
     const candidate = path.join(dir, relativePath);
@@ -54,10 +54,9 @@ function locateFile(relativePath) {
     if (parent === dir) break;
     dir = parent;
   }
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return toRealPath(c);
-  }
-  return null;
+  // 最后兜底：当前工作目录
+  const cwdCandidate = path.join(process.cwd(), relativePath);
+  return fs.existsSync(cwdCandidate) ? toRealPath(cwdCandidate) : null;
 }
 
 function locateTool(relativeName) {
@@ -144,7 +143,7 @@ function buildDetectorConfigs(selectedLabels, logger) {
       });
     }
   }
-  logger(`[CONFIG] 模型类型: ${types.join(',')}，路径: ${types.map((t) => locateFile(t === 'fashn' ? path.join('model', 'fashn_human_parser.onnx') : path.join('model', '320n.onnx'))).join(' | ')}`);
+  logger(`[CONFIG] 模型类型: ${types.join(',')}，路径: ${configs.map((c) => c.modelPath).join(' | ')}`);
   return configs;
 }
 
@@ -178,7 +177,7 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
       spellcheck: false,
     },
   });
@@ -300,6 +299,13 @@ function registerIpc() {
       models: {
         nudenet: !!locateFile(path.join('model', '320n.onnx')),
         fashn: !!locateFile(path.join('model', 'fashn_human_parser.onnx')),
+      },
+      // 标签目录单一数据源：渲染层不再内嵌副本，避免两处维护漂移
+      labels: {
+        nudenet: NUDENET_CATALOG.map((l) => ({ value: l.value, display: l.display, modelType: MODEL_TYPES.NudeNet })),
+        fashn: FASHN_CATALOG.map((l) => ({ value: l.value, display: l.display, modelType: MODEL_TYPES.FashnHumanParser })),
+        nudenetDefaults: [...NUDENET_DEFAULT_SELECTED],
+        fashnDefaults: [...FASHN_DEFAULT_SELECTED],
       },
       versions: {
         electron: process.versions.electron,
@@ -437,7 +443,6 @@ if (!gotLock) {
         const testOutput = path.join(app.getPath('temp'), 'safe-vision-smoke-output.mp4');
         const script = `
           (async () => {
-            const modelPath = ${JSON.stringify(locateFile(path.join('model', '320n.onnx')))};
             const result = await window.api.process({
               mode: 'single',
               inputPath: ${JSON.stringify(testVideo)},
