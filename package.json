@@ -17,6 +17,7 @@
   "build": {
     "appId": "com.safevision.app",
     "productName": "Safe Vision",
+    "electronDist": "node_modules/electron/dist",
     "directories": {
       "output": "release"
     },
