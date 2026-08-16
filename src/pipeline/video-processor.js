@@ -1,12 +1,21 @@
 'use strict';
 
 /**
- * 核心视频处理管线。
- * 读取视频帧 → 按跳帧窗口分组 → 中间帧推理 → 组内全部帧应用遮挡 → 管道写入编码器。
+ * 核心视频处理管线（软件流水线）。
+ * 解码预取泵独立读帧（有界队列）→ 按跳帧窗口分组 → 中间帧推理 →
+ * 组内全部帧应用遮挡 → 批量写入编码器。
+ * 推理下一组与编码上一组重叠，总耗时逼近 max(解码, 推理, 编码)。
  */
 const fs = require('fs');
 const path = require('path');
-const { probeVideo, streamFrames, startWriter, writeFrame, closeWriter, canCopyAudio } = require('./ffmpeg');
+const {
+  probeVideo,
+  startFramePrefetcher,
+  startWriter,
+  writeFrames,
+  closeWriter,
+  canCopyAudio,
+} = require('./ffmpeg');
 const { applyMask } = require('./mask');
 const { Detector } = require('../inference/detectors');
 const { iou } = require('../core/types');
@@ -64,11 +73,13 @@ async function processVideo(options) {
   }
 
   let writer = null;
+  let prefetcher = null;
   try {
     logger(`[INFO] 视频尺寸: ${width}x${height}, fps: ${Number(fps.toFixed(3))}`);
     logger(
       `[INFO] 检测器数量: ${detectorObjs.length}, skip_window=${skipWindow}, optimize_skip=${options.optimizeSkip}, reverse_mask=${options.reverseMask}, preserve_audio=${options.preserveAudio !== false}`
     );
+    logger('[INFO] 流水线: 解码预取泵 + 推理/编码重叠');
 
     // 音频仅在编码安全时可流复制（省一次重编码）；否则仍重编码为 AAC
     const audioCopy = options.preserveAudio !== false && (await canCopyAudio(options.inputPath, { ffprobePath: options.ffprobePath || 'ffprobe' }));
@@ -90,36 +101,29 @@ async function processVideo(options) {
     const results = [];
     const state = {
       groupIndex: 0,
-      previousAnchor: null,
-      pendingGroup: null,
       anyDetectionHit: false,
       totalAppliedDetections: 0,
       frameCount: 0,
     };
+    // 各阶段耗时统计（解码 / 推理 / 编码相互重叠，三者之和 ≥ 总耗时）
+    const timing = { decode: 0, inference: 0, encode: 0 };
 
     const overallStart = Date.now();
-    let currentGroup = [];
 
-    for await (const frame of streamFrames(options.inputPath, options.ffmpegPath || 'ffmpeg', {
+    // 软件流水线：解码预取泵独立读帧，主循环把「推理下一组」与「编码上一组」重叠
+    prefetcher = startFramePrefetcher(options.inputPath, options.ffmpegPath || 'ffmpeg', {
       width,
       height,
       signal,
       logger,
-    })) {
-      throwIfAborted(signal);
-      state.frameCount++;
-      currentGroup.push(frame);
-      if (currentGroup.length === skipWindow) {
-        await processReadyGroup(currentGroup, options, detectorObjs, allowedClasses, writer, results, state);
-        currentGroup = [];
-      }
-    }
+      maxBufferedFrames: 2 * skipWindow,
+    });
 
-    if (currentGroup.length > 0) {
-      await processReadyGroup(currentGroup, options, detectorObjs, allowedClasses, writer, results, state);
+    if (options.optimizeSkip && skipWindow > 1) {
+      await runPipelinedGroupsOptimize(prefetcher, options, detectorObjs, allowedClasses, writer, results, state, timing, signal, skipWindow);
+    } else {
+      await runPipelinedGroups(prefetcher, options, detectorObjs, allowedClasses, writer, results, state, timing, signal, skipWindow);
     }
-
-    await flushPendingGroup(options, detectorObjs, allowedClasses, writer, results, state);
 
     // 关闭编码器输入
     logger('[ENCODE] 帧读取与处理完成，开始关闭编码输入...');
@@ -138,7 +142,8 @@ async function processVideo(options) {
 
     const totalMs = Date.now() - overallStart;
     logger(
-      `[INFO] 处理完成，总帧数: ${results.length}，总应用检测框: ${state.totalAppliedDetections}，总耗时: ${(totalMs / 1000).toFixed(2)}s`
+      `[INFO] 处理完成，总帧数: ${results.length}，总应用检测框: ${state.totalAppliedDetections}，总耗时: ${(totalMs / 1000).toFixed(2)}s` +
+        `（解码 ${(timing.decode / 1000).toFixed(2)}s / 推理 ${(timing.inference / 1000).toFixed(2)}s / 编码 ${(timing.encode / 1000).toFixed(2)}s）`
     );
 
     return {
@@ -150,6 +155,13 @@ async function processVideo(options) {
   } finally {
     for (const d of detectorObjs) {
       d.release();
+    }
+    if (prefetcher) {
+      try {
+        await prefetcher.stop();
+      } catch {
+        // ignore
+      }
     }
     if (writer && !writer.killed) {
       try {
@@ -196,61 +208,139 @@ function ensureOddSkip(skipWindow) {
 }
 
 /**
- * 处理一组就绪帧（含 optimizeSkip 的锚点/挂起逻辑）。
+ * 计时包装：累计 promise 的等待耗时（解码 / 推理 / 编码各阶段相互重叠）。
  */
-async function processReadyGroup(groupFrames, options, detectorObjs, allowedClasses, writer, results, state) {
-  state.groupIndex++;
-
-  if (!options.optimizeSkip || options.skipWindow <= 1) {
-    const current = await detectGroup(groupFrames, detectorObjs, allowedClasses);
-    await processGroupFrames(groupFrames, current.detections, options, writer, results, state);
-    state.previousAnchor = current;
-    return;
-  }
-
-  const isAnchorGroup = state.groupIndex % 2 === 1;
-  if (isAnchorGroup) {
-    const current = await detectGroup(groupFrames, detectorObjs, allowedClasses);
-
-    if (state.pendingGroup && state.previousAnchor) {
-      const similarity = calculateSimilarity(state.previousAnchor.detections, current.detections);
-
-      let pendingDetections;
-      if (similarity >= SIMILARITY_THRESHOLD) {
-        pendingDetections = state.previousAnchor.detections;
-      } else {
-        const detectedPending = await detectGroup(state.pendingGroup.frames, detectorObjs, allowedClasses);
-        pendingDetections = detectedPending.detections;
-      }
-
-      await processGroupFrames(state.pendingGroup.frames, pendingDetections, options, writer, results, state);
-      state.pendingGroup = null;
+function timedPromise(promise, timing, key) {
+  const start = Date.now();
+  return promise.then(
+    (value) => {
+      timing[key] += Date.now() - start;
+      return value;
+    },
+    (error) => {
+      timing[key] += Date.now() - start;
+      throw error;
     }
-
-    await processGroupFrames(groupFrames, current.detections, options, writer, results, state);
-    state.previousAnchor = current;
-    return;
-  }
-
-  state.pendingGroup = { groupIndex: state.groupIndex, frames: groupFrames };
+  );
 }
 
-/** 收尾：处理最后一个挂起组。 */
-async function flushPendingGroup(options, detectorObjs, allowedClasses, writer, results, state) {
-  if (!state.pendingGroup) {
+/**
+ * 标记 promise 为已处理（防止并发早退路径下的 unhandled rejection）。
+ * 返回原 promise，await 它仍能拿到真实结果/错误。
+ */
+function guard(p) {
+  p.catch(() => {});
+  return p;
+}
+
+/**
+ * 两段式流水线（无 optimizeSkip / skipWindow<=1）：
+ * 读下一组 → 启动推理 → 编码上一组（与推理并行）→ 收推理结果。
+ */
+async function runPipelinedGroups(prefetcher, options, detectorObjs, allowedClasses, writer, results, state, timing, signal, skipWindow) {
+  const readGroup = (n) => timedPromise(prefetcher.readGroup(n), timing, 'decode');
+  const detect = (frames) =>
+    timedPromise(detectGroup(frames, detectorObjs, allowedClasses).then((r) => r.detections), timing, 'inference');
+  const write = (frames, detections) => timedPromise(writeGroup(frames, detections, options, writer, results, state), timing, 'encode');
+
+  let group = await readGroup(skipWindow);
+  if (group === null) {
+    return;
+  }
+  state.groupIndex++;
+  state.frameCount += group.length;
+
+  let pDet = guard(detect(group)); // 首组推理立即启动（guard：早退路径防未处理 rejection）
+  let current = group;
+
+  for (;;) {
+    const next = await readGroup(skipWindow); // 队列已预读，几乎立即返回（此间上一组推理在跑）
+    if (next === null) break;
+    throwIfAborted(signal);
+    state.groupIndex++;
+    state.frameCount += next.length;
+    const dets = await pDet; // 收上一组推理结果（推理串行：同一检测器会话不可并发 run）
+    const pDetNext = guard(detect(next)); // 启动下一组推理（与编码上一组并行）
+    await write(current, dets); // 编码上一组
+    current = next;
+    pDet = pDetNext;
+  }
+
+  // 收尾：写入最后一组
+  const dets = await pDet;
+  await write(current, dets);
+}
+
+/**
+ * 含 optimizeSkip 的流水线：奇数组为锚点，偶数组挂起；
+ * 锚点推理立即启动，编码上一锚点与检测当前锚点 / 挂起组并行。
+ */
+async function runPipelinedGroupsOptimize(prefetcher, options, detectorObjs, allowedClasses, writer, results, state, timing, signal, skipWindow) {
+  const readGroup = (n) => timedPromise(prefetcher.readGroup(n), timing, 'decode');
+  const detect = (frames) =>
+    timedPromise(detectGroup(frames, detectorObjs, allowedClasses).then((r) => r.detections), timing, 'inference');
+  const write = (frames, detections) => timedPromise(writeGroup(frames, detections, options, writer, results, state), timing, 'encode');
+
+  let group = await readGroup(skipWindow);
+  if (group === null) {
     return;
   }
 
-  let finalDetections;
-  if (state.previousAnchor) {
-    finalDetections = state.previousAnchor.detections;
-  } else {
-    const detectedPending = await detectGroup(state.pendingGroup.frames, detectorObjs, allowedClasses);
-    finalDetections = detectedPending.detections;
+  state.groupIndex = 1;
+  state.frameCount += group.length;
+  let anchor = group; // 上一锚点组（写入推迟到下一锚点/收尾，以便与推理重叠）
+  let pDetAnchor = guard(detect(anchor)); // 锚点推理立即启动
+  let pending = null; // 挂起组（偶数组）
+
+  for (;;) {
+    const g = await readGroup(skipWindow);
+    if (g === null) break;
+    throwIfAborted(signal);
+    state.frameCount += g.length;
+    state.groupIndex++;
+
+    if (state.groupIndex % 2 === 1) {
+      // 锚点组：编码上一锚点与检测当前锚点并行；检测本身严格串行
+      // （同一检测器会话不可并发 run，FASHN 的 DML→CPU 回退窗口同理）
+      const detsAnchor = await pDetAnchor; // 上一锚点推理（读取期间已在跑）
+      const writePrev = guard(write(anchor, detsAnchor)); // 编码上一锚点（不 await，与推理并行）
+      const pDetNext = guard(detect(g)); // 当前锚点推理：与编码上一锚点并行
+      const detsNext = await pDetNext;
+
+      if (pending) {
+        const similarity = calculateSimilarity(detsAnchor, detsNext);
+        const pDetPending = guard(
+          similarity >= SIMILARITY_THRESHOLD ? Promise.resolve(detsAnchor) : detect(pending.frames)
+        );
+        await writePrev; // 顺序：上一锚点先于挂起组
+        const detsPending = await pDetPending; // 挂起组检测与编码上一锚点并行
+        await write(pending.frames, detsPending);
+        pending = null;
+      } else {
+        await writePrev;
+      }
+
+      anchor = g;
+      pDetAnchor = pDetNext;
+    } else {
+      // 偶数组：仅挂起，等待下一锚点决定复用或重检测
+      pending = { frames: g };
+    }
   }
 
-  await processGroupFrames(state.pendingGroup.frames, finalDetections, options, writer, results, state);
-  state.pendingGroup = null;
+  // 收尾：写入最后一个锚点 + 挂起组（若有）
+  if (anchor) {
+    const detsAnchor = await pDetAnchor;
+    await write(anchor, detsAnchor);
+    if (pending) {
+      // 与原 flushPendingGroup 一致：复用上一锚点检测结果
+      await write(pending.frames, detsAnchor);
+    }
+  } else if (pending) {
+    // 防御分支（首组恒为锚点，正常不会到达）
+    const detsPending = await detect(pending.frames);
+    await write(pending.frames, detsPending);
+  }
 }
 
 /**
@@ -279,9 +369,9 @@ async function detectGroup(groupFrames, detectorObjs, allowedClasses) {
 }
 
 /**
- * 组内全部帧：应用遮挡 → 写入编码器 → 记录结果。
+ * 组内全部帧：应用遮挡 → 记录结果 → 批量写入编码器（writeFrames 背压）。
  */
-async function processGroupFrames(groupFrames, detections, options, writer, results, state) {
+async function writeGroup(groupFrames, detections, options, writer, results, state) {
   const maskOptions = {
     maskStyle: options.maskStyle,
     mosaicBlockSize: options.mosaicBlockSize,
@@ -289,13 +379,14 @@ async function processGroupFrames(groupFrames, detections, options, writer, resu
     reverseMask: options.reverseMask,
   };
 
-  for (const frame of groupFrames) {
+  const buffers = new Array(groupFrames.length);
+  for (let i = 0; i < groupFrames.length; i++) {
+    const frame = groupFrames[i];
     if (detections.length > 0) {
       applyMask(frame.buffer, frame.width, frame.height, detections, maskOptions);
       state.anyDetectionHit = true;
       state.totalAppliedDetections += detections.length;
     }
-    await writeFrame(writer, frame.buffer);
 
     // 结果只保留轻量信息（丢弃大 mask）
     results.push({
@@ -307,7 +398,10 @@ async function processGroupFrames(groupFrames, detections, options, writer, resu
         box: { x: d.box.x, y: d.box.y, width: d.box.width, height: d.box.height },
       })),
     });
+    buffers[i] = frame.buffer;
   }
+
+  await writeFrames(writer, buffers, { signal: options.signal });
 }
 
 /** 检测集合相似度（IoU 双向平均）。 */

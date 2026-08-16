@@ -275,6 +275,302 @@ function closeWriter(writer) {
 }
 
 /**
+ * 批量写入帧到编码器 stdin（带背压）。
+ *
+ * 组内帧连续 write、不逐帧 await：累计未完成写超过阈值（帧数或字节）时
+ * 等待 drain，防止编码器跟不上时内存无限膨胀。调用方在组结束 / closeWriter
+ * 前 await 本函数，即可保证所有帧已写入。
+ *
+ * @param {object} writer startWriter() 返回的编码器进程
+ * @param {Buffer[]} buffers 帧缓冲（每帧独立 Buffer，写入不涉及复用）
+ * @param {object} [opts]
+ * @param {number} [opts.maxPendingFrames=16] 未完成写帧数上限
+ * @param {number} [opts.maxPendingBytes=32*1024*1024] 未完成写字节上限
+ * @param {AbortSignal} [opts.signal] 取消信号（写前检查）
+ */
+async function writeFrames(writer, buffers, { maxPendingFrames = 16, maxPendingBytes = 32 * 1024 * 1024, signal } = {}) {
+  // stdin 断开（编码器进程死亡 → EPIPE）时，流会 emit 'error'；无监听会以
+  // uncaught 'error' 崩溃进程。真实错误仍会经 write 回调的 err 传播。
+  if (!writer.__sfWriteErrorGuard) {
+    writer.__sfWriteErrorGuard = true;
+    writer.stdin.on('error', () => {});
+  }
+
+  let pendingFrames = 0;
+  let pendingBytes = 0;
+  let underThreshold = null; // 未完成写低于阈值时 resolve 的等待者（至多一个）
+  const completions = [];
+
+  const kick = () => {
+    if (underThreshold && pendingFrames < maxPendingFrames && pendingBytes < maxPendingBytes) {
+      const resolve = underThreshold;
+      underThreshold = null;
+      resolve();
+    }
+  };
+
+  const writeOne = (buf) => {
+    pendingFrames++;
+    pendingBytes += buf.length;
+    const p = new Promise((resolve, reject) => {
+      writer.stdin.write(buf, (err) => {
+        pendingFrames--;
+        pendingBytes -= buf.length;
+        kick();
+        if (err) reject(err);
+        else resolve();
+      });
+    });
+    // 标记已处理：调用方早退（取消/其它错误）时，在途写回调的 EPIPE rejection
+    // 不会成为 unhandled rejection；await 该 promise 仍能看到真实错误。
+    p.catch(() => {});
+    return p;
+  };
+
+  for (const buf of buffers) {
+    if (signal && signal.aborted) {
+      const err = new Error('已取消');
+      err.name = 'AbortError';
+      err.cancelled = true;
+      throw err;
+    }
+    completions.push(writeOne(buf));
+    if (pendingFrames >= maxPendingFrames || pendingBytes >= maxPendingBytes) {
+      // 等待未完成写降到阈值以下（由完成回调 kick 唤醒；无自旋）
+      await new Promise((resolve) => {
+        underThreshold = resolve;
+        kick();
+      });
+    }
+  }
+  await Promise.all(completions);
+}
+
+/**
+ * 启动帧预取泵：独立 async 循环持续从 ffmpeg stdout 读帧，填充有界队列
+ * （帧数 / 字节双上限），对外按组消费。
+ *
+ * 解决原逐帧 generator 的串行问题：解码不再被下游推理 / 编码阻塞，
+ * readGroup(n) 因队列已预读而几乎立即返回。
+ *
+ * @param {string} inputPath
+ * @param {string} ffmpegPath
+ * @param {object} opts { width, height, signal, maxBufferedFrames, maxBufferedBytes, logger }
+ * @returns {{ readGroup: (n:number)=>Promise<Array|null>, stop: ()=>Promise<void> }}
+ *   readGroup(n) 返回至多 n 帧（{index,width,height,buffer}）；EOF 时返回剩余帧
+ *   （可能少于 n）或 null（无剩余帧）。
+ *   stop() 终止读取进程并等待泵退出；正常 EOF 后调用为无操作。
+ */
+function startFramePrefetcher(inputPath, ffmpegPath, { width, height, signal, maxBufferedFrames = 60, maxBufferedBytes = 64 * 1024 * 1024, logger = () => {} } = {}) {
+  const frameSize = width * height * 3;
+  const args = ['-y', '-i', inputPath, '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-vsync', '0', 'pipe:1'];
+
+  const proc = spawn(ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+
+  let stderrTail = '';
+  proc.stderr.on('data', (c) => {
+    stderrTail = (stderrTail + c.toString()).slice(-8000);
+  });
+
+  // 进程退出信息：spawn 错误或 close 退出码（统一 resolve，避免未处理 rejection）
+  const exitInfo = new Promise((resolve) => {
+    proc.once('error', (err) => resolve({ error: err }));
+    proc.once('close', (code) => resolve({ code }));
+  });
+
+  const queue = []; // 已就绪帧
+  let queuedBytes = 0;
+  let eof = false; // 泵已结束（无论成败）
+  let cleanEof = false; // 正常读到 EOF 且进程退出码 0
+  let fatalError = null; // 泵致命错误（非 0 退出 / spawn 失败 / 取消）
+  let aborted = false; // AbortSignal 触发
+  let stopped = false; // stop() 触发
+  const waiters = []; // {type:'group'|'space', want?, resolve, reject}
+
+  const makeAbort = () => {
+    const err = new Error('已取消');
+    err.name = 'AbortError';
+    err.cancelled = true;
+    return err;
+  };
+
+  const isFull = () => queue.length >= maxBufferedFrames || queuedBytes >= maxBufferedBytes;
+
+  function kick() {
+    if (fatalError) {
+      const err = fatalError;
+      const list = waiters.splice(0);
+      for (const w of list) w.reject(err);
+      return;
+    }
+    if (cleanEof) {
+      // 泵结束：满足所有等待者（组等待者取剩余帧，可能不足 want）
+      const list = waiters.splice(0);
+      for (const w of list) {
+        if (w.type === 'group') {
+          const frames = queue.splice(0, Math.min(w.want, queue.length));
+          queuedBytes -= frames.reduce((a, f) => a + f.length, 0);
+          w.resolve(frames.length ? frames : null);
+        } else {
+          w.resolve();
+        }
+      }
+      return;
+    }
+    // 常规：满足组等待者 + 释放空间等待者（循环至无进展）
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      for (let i = 0; i < waiters.length; i++) {
+        const w = waiters[i];
+        if (w.type === 'space') {
+          if (!isFull()) {
+            waiters.splice(i, 1);
+            w.resolve();
+            progressed = true;
+            break;
+          }
+          continue;
+        }
+        if (queue.length >= w.want) {
+          waiters.splice(i, 1);
+          const frames = queue.splice(0, w.want);
+          queuedBytes -= w.want * frameSize;
+          w.resolve(frames);
+          progressed = true;
+          break;
+        }
+      }
+    }
+  }
+
+  const onAbort = () => {
+    if (aborted) return;
+    aborted = true;
+    try {
+      proc.kill();
+    } catch {
+      // ignore
+    }
+    queue.length = 0;
+    queuedBytes = 0;
+    const err = makeAbort();
+    const list = waiters.splice(0);
+    for (const w of list) w.reject(err);
+  };
+
+  if (signal) {
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  }
+
+  function waitForSpace() {
+    if (aborted || stopped || eof || fatalError || !isFull()) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      waiters.push({ type: 'space', resolve, reject });
+      kick(); // 防止状态在 push 前已变化而漏唤醒
+    });
+  }
+
+  const pump = (async () => {
+    // 预分配累积缓冲 + 游标滑动（与 streamFrames 相同的 O(n) 策略）
+    let acc = Buffer.allocUnsafe(Math.max(frameSize, 1));
+    let filled = 0;
+    let index = 0;
+    try {
+      for await (const chunk of proc.stdout) {
+        if (aborted || stopped) throw makeAbort();
+        if (acc.length - filled < chunk.length) {
+          const grown = Buffer.allocUnsafe(Math.max(acc.length * 2, filled + chunk.length));
+          acc.copy(grown, 0, 0, filled);
+          acc = grown;
+        }
+        chunk.copy(acc, filled);
+        filled += chunk.length;
+        while (filled >= frameSize) {
+          const frame = Buffer.allocUnsafe(frameSize);
+          acc.copy(frame, 0, 0, frameSize);
+          acc.copyWithin(0, frameSize, filled);
+          filled -= frameSize;
+          index++;
+          queue.push({ index, width, height, buffer: frame });
+          queuedBytes += frameSize;
+        }
+        kick();
+        // 背压：队列满时暂停读取，等待消费腾出空间
+        while (!aborted && !stopped && !eof && !fatalError && isFull()) {
+          await waitForSpace();
+        }
+      }
+      // stdout EOF：等待进程退出码确认成功
+      const info = await exitInfo;
+      if (aborted || stopped) throw makeAbort();
+      if (info.error) throw info.error;
+      if (info.code !== 0) {
+        throw new Error(`ffmpeg 读取失败（退出码 ${info.code}）: ${stderrTail.slice(-1500)}`);
+      }
+      cleanEof = true;
+    } catch (err) {
+      if (aborted || stopped) {
+        fatalError = makeAbort();
+      } else {
+        fatalError = err;
+      }
+    } finally {
+      eof = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
+      kick();
+    }
+  })();
+
+  function readGroup(n) {
+    if (fatalError) return Promise.reject(fatalError);
+    if (aborted || stopped) return Promise.reject(makeAbort());
+    if (cleanEof) {
+      if (queue.length === 0) return Promise.resolve(null);
+      const frames = queue.splice(0, Math.min(n, queue.length));
+      queuedBytes -= frames.reduce((a, f) => a + f.length, 0);
+      kick();
+      return Promise.resolve(frames);
+    }
+    if (queue.length >= n) {
+      const frames = queue.splice(0, n);
+      queuedBytes -= n * frameSize;
+      kick();
+      return Promise.resolve(frames);
+    }
+    return new Promise((resolve, reject) => {
+      waiters.push({ type: 'group', want: n, resolve, reject });
+      kick();
+    });
+  }
+
+  async function stop() {
+    if (!(stopped || eof)) {
+      stopped = true;
+      try {
+        proc.kill();
+      } catch {
+        // ignore
+      }
+      const err = makeAbort();
+      const list = waiters.splice(0);
+      for (const w of list) w.reject(err);
+    }
+    // 防御：进程未能及时退出时最多等 2s，避免悬挂
+    await Promise.race([
+      pump.catch(() => {}),
+      new Promise((r) => setTimeout(r, 2000)),
+    ]);
+  }
+
+  return { readGroup, stop };
+}
+
+/**
  * 压缩视频（CRF 28 / preset medium）。
  */
 async function compressVideo(inputPath, outputPath, { ffmpegPath = 'ffmpeg', preserveAudio = true, logger = () => {} } = {}) {
@@ -334,8 +630,10 @@ async function canCopyAudio(inputPath, { ffprobePath = 'ffprobe' } = {}) {
 module.exports = {
   probeVideo,
   streamFrames,
+  startFramePrefetcher,
   startWriter,
   writeFrame,
+  writeFrames,
   closeWriter,
   compressVideo,
   formatFps,
